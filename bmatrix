@@ -89,8 +89,9 @@ COLOR_MAP = {
 @dataclass
 class CoinDrop:
     x: int
-    y: float
-    speed: float
+    y: int
+    period: int  # Move 1 row every `period` ticks (1=fast, 2=medium, 3=slow)
+    phase: int
     size_idx: int
     color_idx: int
     bold: bool
@@ -105,7 +106,6 @@ def init_colors() -> dict:
     except curses.error:
         bg = curses.COLOR_BLACK
 
-    # Check 256-color support for true Bitcoin orange/gold (#F7931A -> 214 / 208 / 220)
     has_256 = curses.COLORS >= 256
     gold_bright = 214 if has_256 else curses.COLOR_YELLOW
     gold_mid = 208 if has_256 else curses.COLOR_YELLOW
@@ -142,19 +142,99 @@ def spawn_drop(max_y: int, max_x: int, coins: List[Tuple[str, ...]], start_offsc
     sprite_h = len(sprite)
 
     x = random.randint(0, max(0, max_x - sprite_w - 1))
-    y = float(-sprite_h - random.randint(0, max(4, max_y // 2))) if start_offscreen else float(random.randint(0, max(1, max_y - 1)))
+    y = -sprite_h - random.randint(0, max(4, max_y // 2)) if start_offscreen else random.randint(0, max(1, max_y - 1))
 
-    # Parallax: larger coins fall faster & look closer
-    base_speed = 0.25 + (size_idx * 0.14) + random.uniform(0.0, 0.22)
+    # Clean integer-tick parallax: avoids fractional beat-frequency jitter
+    if size_idx >= 4:
+        period = 1
+    elif size_idx >= 2:
+        period = 2
+    else:
+        period = 3
+
     return CoinDrop(
         x=x,
         y=y,
-        speed=base_speed,
+        period=period,
+        phase=random.randint(0, period - 1),
         size_idx=size_idx,
         color_idx=random.randint(0, 5),
         bold=size_idx >= 3 or random.random() < 0.35,
-        trail_len=random.randint(2, 6) if size_idx <= 2 else 0,
+        trail_len=random.randint(2, 5) if size_idx <= 2 else 0,
     )
+
+
+def erase_drop(stdscr: "curses._CursesWindow", drop: CoinDrop, coins: List[Tuple[str, ...]], max_y: int, max_x: int) -> None:
+    sprite = coins[drop.size_idx]
+    if drop.trail_len > 0:
+        for t in range(1, drop.trail_len + 1):
+            ty = drop.y - t
+            if 0 <= ty < max_y - 1 and 0 <= drop.x < max_x - 1:
+                try:
+                    stdscr.addch(ty, drop.x, " ")
+                except curses.error:
+                    pass
+    for row_idx, line in enumerate(sprite):
+        ry = drop.y + row_idx
+        if 0 <= ry < max_y - 1 and 0 <= drop.x < max_x:
+            blank = " " * min(len(line), max(0, max_x - drop.x - 1))
+            if blank:
+                try:
+                    stdscr.addstr(ry, drop.x, blank)
+                except curses.error:
+                    pass
+
+
+def draw_drop(
+    stdscr: "curses._CursesWindow",
+    drop: CoinDrop,
+    coins: List[Tuple[str, ...]],
+    pairs: dict,
+    color_mode: str,
+    rainbow_keys: List[str],
+    force_bold: bool,
+    trail_char: str,
+    mini_char: str,
+    max_y: int,
+    max_x: int,
+) -> None:
+    sprite = coins[drop.size_idx]
+    active_key = rainbow_keys[drop.color_idx % len(rainbow_keys)] if color_mode == "rainbow" else color_mode
+    shade_ids = pairs[active_key]
+
+    if drop.size_idx >= 4:
+        pair_id = shade_ids[0]
+    elif drop.size_idx >= 2:
+        pair_id = shade_ids[1]
+    else:
+        pair_id = shade_ids[2]
+
+    attr = curses.color_pair(pair_id)
+    if force_bold or drop.bold:
+        attr |= curses.A_BOLD
+    if drop.size_idx <= 1:
+        attr |= curses.A_DIM
+
+    if drop.trail_len > 0:
+        trail_attr = curses.color_pair(shade_ids[2]) | curses.A_DIM
+        for t in range(1, drop.trail_len + 1):
+            ty = drop.y - t
+            if 0 <= ty < max_y - 1 and 0 <= drop.x < max_x - 1:
+                ch = mini_char if (t == 1 and (drop.color_idx % 2 == 0)) else trail_char
+                try:
+                    stdscr.addstr(ty, drop.x, ch, trail_attr)
+                except curses.error:
+                    pass
+
+    for row_idx, line in enumerate(sprite):
+        ry = drop.y + row_idx
+        if 0 <= ry < max_y - 1 and 0 <= drop.x < max_x:
+            clipped = line[: max(0, max_x - drop.x - 1)]
+            if clipped:
+                try:
+                    stdscr.addstr(ry, drop.x, clipped, attr)
+                except curses.error:
+                    pass
 
 
 def run_bmatrix(stdscr: "curses._CursesWindow", args: argparse.Namespace) -> None:
@@ -172,19 +252,23 @@ def run_bmatrix(stdscr: "curses._CursesWindow", args: argparse.Namespace) -> Non
     paused = False
 
     max_y, max_x = stdscr.getmaxyx()
-    target_drops = max(12, int((max_x * density) / 4.5))
+    target_drops = max(10, int((max_x * density) / 6.0))
     drops: List[CoinDrop] = [spawn_drop(max_y, max_x, coins, start_offscreen=False) for _ in range(target_drops)]
 
     trail_char = "." if args.ascii else "·"
     mini_char = "B" if args.ascii else "₿"
 
-    frame_interval = 1.0 / 24.0
-    last_time = time.monotonic()
+    stdscr.clear()
+    for drop in drops:
+        draw_drop(stdscr, drop, coins, pairs, color_mode, rainbow_keys, force_bold, trail_char, mini_char, max_y, max_x)
+    stdscr.noutrefresh()
+    curses.doupdate()
+
+    tick = 0
 
     while True:
-        now = time.monotonic()
-        dt = min(0.1, max(0.001, now - last_time))
-        last_time = now
+        frame_start = time.monotonic()
+        redraw_all = False
 
         # Drain all pending input so key presses never lag
         while True:
@@ -199,92 +283,70 @@ def run_bmatrix(stdscr: "curses._CursesWindow", args: argparse.Namespace) -> Non
                 paused = not paused
             elif key == ord("b"):
                 force_bold = not force_bold
+                redraw_all = True
             elif ord("0") <= key <= ord("9"):
                 val = key - ord("0")
                 speed_level = 10 if val == 0 else val
             elif key in (ord("g"), ord("y")):
                 color_mode = "gold"
+                redraw_all = True
             elif key == ord("e"):
                 color_mode = "green"
+                redraw_all = True
             elif key == ord("c"):
                 color_mode = "cyan"
+                redraw_all = True
             elif key == ord("r"):
                 color_mode = "red"
+                redraw_all = True
             elif key == ord("m"):
                 color_mode = "magenta"
+                redraw_all = True
             elif key == ord("w"):
                 color_mode = "white"
+                redraw_all = True
             elif key == ord("x"):
                 color_mode = "rainbow"
+                redraw_all = True
 
         new_y, new_x = stdscr.getmaxyx()
         if new_y != max_y or new_x != max_x:
             max_y, max_x = new_y, new_x
-            target_drops = max(12, int((max_x * density) / 4.5))
+            target_drops = max(10, int((max_x * density) / 6.0))
             stdscr.clear()
+            redraw_all = True
 
         while len(drops) < target_drops:
             drops.append(spawn_drop(max_y, max_x, coins, start_offscreen=True))
         if len(drops) > target_drops:
+            for extra in drops[target_drops:]:
+                erase_drop(stdscr, extra, coins, max_y, max_x)
             drops = drops[:target_drops]
 
         if not paused:
-            stdscr.erase()
-            # Rows per second scaled by speed_level (1..10)
-            rows_per_sec = 8.0 + (speed_level * 3.2)
-
-            for i, drop in enumerate(drops):
-                sprite = coins[drop.size_idx]
-                active_key = rainbow_keys[drop.color_idx % len(rainbow_keys)] if color_mode == "rainbow" else color_mode
-                shade_ids = pairs[active_key]
-
-                if drop.size_idx >= 4:
-                    pair_id = shade_ids[0]
-                elif drop.size_idx >= 2:
-                    pair_id = shade_ids[1]
-                else:
-                    pair_id = shade_ids[2]
-
-                attr = curses.color_pair(pair_id)
-                if force_bold or drop.bold:
-                    attr |= curses.A_BOLD
-                if drop.size_idx <= 1:
-                    attr |= curses.A_DIM
-
-                base_y = int(drop.y)
-
-                # Deterministic satoshi trail above tiny/small drops (no per-frame flicker)
-                if drop.trail_len > 0:
-                    trail_attr = curses.color_pair(shade_ids[2]) | curses.A_DIM
-                    for t in range(1, drop.trail_len + 1):
-                        ty = base_y - t
-                        if 0 <= ty < max_y - 1 and 0 <= drop.x < max_x - 1:
-                            ch = mini_char if (t == 1 and (drop.color_idx % 2 == 0)) else trail_char
-                            try:
-                                stdscr.addstr(ty, drop.x, ch, trail_attr)
-                            except curses.error:
-                                pass
-
-                # Draw coin sprite
-                for row_idx, line in enumerate(sprite):
-                    ry = base_y + row_idx
-                    if 0 <= ry < max_y - 1 and 0 <= drop.x < max_x:
-                        clipped = line[: max(0, max_x - drop.x - 1)]
-                        if clipped:
-                            try:
-                                stdscr.addstr(ry, drop.x, clipped, attr)
-                            except curses.error:
-                                pass
-
-                drop.y += drop.speed * rows_per_sec * dt
-                if int(drop.y) > max_y + 1:
-                    drops[i] = spawn_drop(max_y, max_x, coins, start_offscreen=True)
+            tick += 1
+            if redraw_all:
+                stdscr.erase()
+                for drop in drops:
+                    draw_drop(stdscr, drop, coins, pairs, color_mode, rainbow_keys, force_bold, trail_char, mini_char, max_y, max_x)
+            else:
+                for i, drop in enumerate(drops):
+                    if (tick + drop.phase) % drop.period != 0:
+                        continue
+                    erase_drop(stdscr, drop, coins, max_y, max_x)
+                    drop.y += 1
+                    if drop.y > max_y + 1:
+                        drops[i] = spawn_drop(max_y, max_x, coins, start_offscreen=True)
+                    else:
+                        draw_drop(stdscr, drop, coins, pairs, color_mode, rainbow_keys, force_bold, trail_char, mini_char, max_y, max_x)
 
             stdscr.noutrefresh()
             curses.doupdate()
 
-        elapsed = time.monotonic() - now
-        sleep_time = frame_interval - elapsed
+        # Tick interval: speed 1 = 105ms, speed 5 = 55ms, speed 10 = 22ms
+        tick_interval = max(0.022, 0.115 - (speed_level * 0.0095))
+        elapsed = time.monotonic() - frame_start
+        sleep_time = tick_interval - elapsed
         if sleep_time > 0:
             time.sleep(sleep_time)
 
