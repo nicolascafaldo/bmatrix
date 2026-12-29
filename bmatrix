@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""
+bmatrix — cmatrix-style terminal screensaver that rains Bitcoins of various sizes.
+"""
+
+import argparse
+import curses
+import random
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from typing import List, Tuple
+
+COINS_UNICODE: List[Tuple[str, ...]] = [
+    # Tiny / satoshi
+    ("₿",),
+    ("·",),
+    # Small
+    ("(₿)",),
+    # Medium (3x5)
+    (
+        " ╭─╮ ",
+        " │₿│ ",
+        " ╰─╯ ",
+    ),
+    # Large (5x7)
+    (
+        "  ╭───╮ ",
+        " ╱  ₿  ╲",
+        "│  ₿₿₿  │",
+        " ╲  ₿  ╱",
+        "  ╰───╯ ",
+    ),
+    # Extra-Large (7x11)
+    (
+        "   ╭─────╮  ",
+        "  ╱   ₿   ╲ ",
+        " ╱  ╭───╮  ╲",
+        "│   │ ₿ │   │",
+        " ╲  ╰───╯  ╱",
+        "  ╲   ₿   ╱ ",
+        "   ╰─────╯  ",
+    ),
+]
+
+COINS_ASCII: List[Tuple[str, ...]] = [
+    ("B",),
+    (".",),
+    ("(B)",),
+    (
+        " .-. ",
+        " |B| ",
+        " '-' ",
+    ),
+    (
+        "  .---. ",
+        " /  B  \\",
+        "|  BBB  |",
+        " \\  B  /",
+        "  '---' ",
+    ),
+    (
+        "   .-----.  ",
+        "  /   B   \\ ",
+        " /  .---.  \\",
+        "|   | B |   |",
+        " \\  '---'  /",
+        "  \\   B   / ",
+        "   '-----'  ",
+    ),
+]
+
+# Weights favor smaller & medium coins with occasional large/XL coins
+SIZE_WEIGHTS = [34, 16, 22, 16, 8, 4]
+
+COLOR_MAP = {
+    "gold": "gold",
+    "yellow": "gold",
+    "green": "green",
+    "cyan": "cyan",
+    "red": "red",
+    "magenta": "magenta",
+    "white": "white",
+    "rainbow": "rainbow",
+}
+
+
+@dataclass
+class CoinDrop:
+    x: int
+    y: float
+    speed: float
+    size_idx: int
+    color_idx: int
+    bold: bool
+    trail_len: int
+
+
+def init_colors() -> dict:
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+        bg = -1
+    except curses.error:
+        bg = curses.COLOR_BLACK
+
+    # Check 256-color support for true Bitcoin orange/gold (#F7931A -> 214 / 208 / 220)
+    has_256 = curses.COLORS >= 256
+    gold_bright = 214 if has_256 else curses.COLOR_YELLOW
+    gold_mid = 208 if has_256 else curses.COLOR_YELLOW
+    gold_dim = 136 if has_256 else curses.COLOR_YELLOW
+
+    pairs = {}
+    palette = {
+        "gold": [gold_bright, gold_mid, gold_dim],
+        "green": [curses.COLOR_GREEN, curses.COLOR_GREEN, curses.COLOR_GREEN],
+        "cyan": [curses.COLOR_CYAN, curses.COLOR_CYAN, curses.COLOR_BLUE],
+        "red": [curses.COLOR_RED, curses.COLOR_RED, curses.COLOR_RED],
+        "magenta": [curses.COLOR_MAGENTA, curses.COLOR_MAGENTA, curses.COLOR_MAGENTA],
+        "white": [curses.COLOR_WHITE, curses.COLOR_WHITE, curses.COLOR_WHITE],
+    }
+
+    pair_id = 1
+    for name, shades in palette.items():
+        ids = []
+        for fg in shades:
+            try:
+                curses.init_pair(pair_id, fg, bg)
+            except curses.error:
+                curses.init_pair(pair_id, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+            ids.append(pair_id)
+            pair_id += 1
+        pairs[name] = ids
+    return pairs
+
+
+def spawn_drop(max_y: int, max_x: int, coins: List[Tuple[str, ...]], start_offscreen: bool = True) -> CoinDrop:
+    size_idx = random.choices(range(len(coins)), weights=SIZE_WEIGHTS, k=1)[0]
+    sprite = coins[size_idx]
+    sprite_w = max(len(line) for line in sprite)
+    sprite_h = len(sprite)
+
+    x = random.randint(0, max(0, max_x - sprite_w - 1))
+    y = float(-sprite_h - random.randint(0, max(4, max_y // 2))) if start_offscreen else float(random.randint(0, max(1, max_y - 1)))
+
+    # Parallax: larger coins fall faster & look closer
+    base_speed = 0.25 + (size_idx * 0.14) + random.uniform(0.0, 0.22)
+    return CoinDrop(
+        x=x,
+        y=y,
+        speed=base_speed,
+        size_idx=size_idx,
+        color_idx=random.randint(0, 5),
+        bold=size_idx >= 3 or random.random() < 0.35,
+        trail_len=random.randint(2, 6) if size_idx <= 2 else 0,
+    )
+
+
+def run_bmatrix(stdscr: "curses._CursesWindow", args: argparse.Namespace) -> None:
+    curses.curs_set(0)
+    stdscr.nodelay(True)
+    stdscr.timeout(0)
+
+    pairs = init_colors()
+    coins = COINS_ASCII if args.ascii else COINS_UNICODE
+    color_mode = COLOR_MAP.get(args.color.lower(), "gold")
+    rainbow_keys = ["gold", "green", "cyan", "red", "magenta", "white"]
+    speed_level = max(1, min(10, args.speed))
+    density = max(1, min(10, args.density))
+    force_bold = args.bold
+    paused = False
+
+    max_y, max_x = stdscr.getmaxyx()
+    target_drops = max(12, int((max_x * density) / 4.5))
+    drops: List[CoinDrop] = [spawn_drop(max_y, max_x, coins, start_offscreen=False) for _ in range(target_drops)]
+
+    trail_char = "." if args.ascii else "·"
+    mini_char = "B" if args.ascii else "₿"
+
+    while True:
+        # Handle input
+        key = stdscr.getch()
+        if key != -1:
+            if args.screensaver:
+                break
+            if key in (ord("q"), ord("Q"), 27):
+                break
+            elif key in (ord("p"), ord("P"), ord(" ")):
+                paused = not paused
+            elif key == ord("b"):
+                force_bold = not force_bold
+            elif ord("0") <= key <= ord("9"):
+                val = key - ord("0")
+                speed_level = 10 if val == 0 else val
+            elif key in (ord("g"), ord("y")):
+                color_mode = "gold"
+            elif key == ord("e"):
+                color_mode = "green"
+            elif key == ord("c"):
+                color_mode = "cyan"
+            elif key == ord("r"):
+                color_mode = "red"
+            elif key == ord("m"):
+                color_mode = "magenta"
+            elif key == ord("w"):
+                color_mode = "white"
+            elif key == ord("x"):
+                color_mode = "rainbow"
+
+        new_y, new_x = stdscr.getmaxyx()
+        if new_y != max_y or new_x != max_x:
+            max_y, max_x = new_y, new_x
+            target_drops = max(12, int((max_x * density) / 4.5))
+            stdscr.clear()
+
+        # Adjust drop count on resize
+        while len(drops) < target_drops:
+            drops.append(spawn_drop(max_y, max_x, coins, start_offscreen=True))
+        if len(drops) > target_drops:
+            drops = drops[:target_drops]
+
+        if not paused:
+            stdscr.erase()
+            speed_mult = 0.28 + (speed_level * 0.16)
+
+            for i, drop in enumerate(drops):
+                sprite = coins[drop.size_idx]
+                active_key = rainbow_keys[drop.color_idx % len(rainbow_keys)] if color_mode == "rainbow" else color_mode
+                shade_ids = pairs[active_key]
+
+                # Pick shade: larger coins are brighter, tiny coins dimmer
+                if drop.size_idx >= 4:
+                    pair_id = shade_ids[0]
+                elif drop.size_idx >= 2:
+                    pair_id = shade_ids[1]
+                else:
+                    pair_id = shade_ids[2]
+
+                attr = curses.color_pair(pair_id)
+                if force_bold or drop.bold:
+                    attr |= curses.A_BOLD
+                if drop.size_idx <= 1:
+                    attr |= curses.A_DIM
+
+                # Draw faint satoshi trail above tiny/small drops
+                if drop.trail_len > 0:
+                    trail_attr = curses.color_pair(shade_ids[2]) | curses.A_DIM
+                    for t in range(1, drop.trail_len + 1):
+                        ty = int(drop.y) - t
+                        if 0 <= ty < max_y - 1 and 0 <= drop.x < max_x - 1:
+                            ch = mini_char if t == 1 and random.random() < 0.35 else trail_char
+                            try:
+                                stdscr.addstr(ty, drop.x, ch, trail_attr)
+                            except curses.error:
+                                pass
+
+                # Draw coin sprite
+                base_y = int(drop.y)
+                for row_idx, line in enumerate(sprite):
+                    ry = base_y + row_idx
+                    if 0 <= ry < max_y - 1 and 0 <= drop.x < max_x:
+                        clipped = line[: max(0, max_x - drop.x - 1)]
+                        if clipped:
+                            try:
+                                stdscr.addstr(ry, drop.x, clipped, attr)
+                            except curses.error:
+                                pass
+
+                drop.y += drop.speed * speed_mult
+                if base_y > max_y + 1:
+                    drops[i] = spawn_drop(max_y, max_x, coins, start_offscreen=True)
+
+            stdscr.refresh()
+
+        time.sleep(0.035)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="bmatrix",
+        description="cmatrix-style terminal screensaver that rains Bitcoins of various sizes.",
+    )
+    parser.add_argument(
+        "-C",
+        "--color",
+        default="gold",
+        choices=["gold", "yellow", "green", "cyan", "red", "magenta", "white", "rainbow"],
+        help="Coin color (default: gold)",
+    )
+    parser.add_argument(
+        "-u",
+        "--speed",
+        type=int,
+        default=5,
+        help="Fall speed from 1 (slowest) to 10 (fastest), default 5",
+    )
+    parser.add_argument(
+        "-d",
+        "--density",
+        type=int,
+        default=5,
+        help="Rain density from 1 (sparse) to 10 (heavy), default 5",
+    )
+    parser.add_argument(
+        "-b",
+        "--bold",
+        action="store_true",
+        help="Force bold characters for all coins",
+    )
+    parser.add_argument(
+        "-s",
+        "--screensaver",
+        action="store_true",
+        help="Screensaver mode: exit on any key press",
+    )
+    parser.add_argument(
+        "-a",
+        "--ascii",
+        action="store_true",
+        help="Use pure ASCII characters instead of Unicode ₿ and box drawing",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    args = parse_args()
+    try:
+        curses.wrapper(run_bmatrix, args)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
