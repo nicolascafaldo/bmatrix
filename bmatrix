@@ -13,34 +13,17 @@ from dataclasses import dataclass
 from typing import List, Tuple
 
 COINS_UNICODE: List[Tuple[str, ...]] = [
-    # Tiny / satoshi
+    # Bitcoin logo
     ("₿",),
+    # Tiny satoshi speck
     ("·",),
-    # Small
+    # Small coin
     ("(₿)",),
-    # Medium (3x5)
+    # Compact framed coin (3x5)
     (
         " ╭─╮ ",
         " │₿│ ",
         " ╰─╯ ",
-    ),
-    # Large (5x7)
-    (
-        "  ╭───╮ ",
-        " ╱  ₿  ╲",
-        "│  ₿₿₿  │",
-        " ╲  ₿  ╱",
-        "  ╰───╯ ",
-    ),
-    # Extra-Large (7x11)
-    (
-        "   ╭─────╮  ",
-        "  ╱   ₿   ╲ ",
-        " ╱  ╭───╮  ╲",
-        "│   │ ₿ │   │",
-        " ╲  ╰───╯  ╱",
-        "  ╲   ₿   ╱ ",
-        "   ╰─────╯  ",
     ),
 ]
 
@@ -53,26 +36,9 @@ COINS_ASCII: List[Tuple[str, ...]] = [
         " |B| ",
         " '-' ",
     ),
-    (
-        "  .---. ",
-        " /  B  \\",
-        "|  BBB  |",
-        " \\  B  /",
-        "  '---' ",
-    ),
-    (
-        "   .-----.  ",
-        "  /   B   \\ ",
-        " /  .---.  \\",
-        "|   | B |   |",
-        " \\  '---'  /",
-        "  \\   B   / ",
-        "   '-----'  ",
-    ),
 ]
 
-# Weights favor smaller & medium coins with occasional large/XL coins
-SIZE_WEIGHTS = [34, 16, 22, 16, 8, 4]
+SIZE_WEIGHTS = [42, 18, 24, 16]
 
 COLOR_MAP = {
     "gold": "gold",
@@ -145,7 +111,7 @@ def spawn_drop(max_y: int, max_x: int, coins: List[Tuple[str, ...]], start_offsc
     y = -sprite_h - random.randint(0, max(4, max_y // 2)) if start_offscreen else random.randint(0, max(1, max_y - 1))
 
     # Clean integer-tick parallax: avoids fractional beat-frequency jitter
-    if size_idx >= 4:
+    if size_idx >= 3:
         period = 1
     elif size_idx >= 2:
         period = 2
@@ -202,7 +168,7 @@ def draw_drop(
     active_key = rainbow_keys[drop.color_idx % len(rainbow_keys)] if color_mode == "rainbow" else color_mode
     shade_ids = pairs[active_key]
 
-    if drop.size_idx >= 4:
+    if drop.size_idx >= 3:
         pair_id = shade_ids[0]
     elif drop.size_idx >= 2:
         pair_id = shade_ids[1]
