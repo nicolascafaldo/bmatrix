@@ -178,14 +178,23 @@ def run_bmatrix(stdscr: "curses._CursesWindow", args: argparse.Namespace) -> Non
     trail_char = "." if args.ascii else "·"
     mini_char = "B" if args.ascii else "₿"
 
+    frame_interval = 1.0 / 24.0
+    last_time = time.monotonic()
+
     while True:
-        # Handle input
-        key = stdscr.getch()
-        if key != -1:
+        now = time.monotonic()
+        dt = min(0.1, max(0.001, now - last_time))
+        last_time = now
+
+        # Drain all pending input so key presses never lag
+        while True:
+            key = stdscr.getch()
+            if key == -1:
+                break
             if args.screensaver:
-                break
+                return
             if key in (ord("q"), ord("Q"), 27):
-                break
+                return
             elif key in (ord("p"), ord("P"), ord(" ")):
                 paused = not paused
             elif key == ord("b"):
@@ -214,7 +223,6 @@ def run_bmatrix(stdscr: "curses._CursesWindow", args: argparse.Namespace) -> Non
             target_drops = max(12, int((max_x * density) / 4.5))
             stdscr.clear()
 
-        # Adjust drop count on resize
         while len(drops) < target_drops:
             drops.append(spawn_drop(max_y, max_x, coins, start_offscreen=True))
         if len(drops) > target_drops:
@@ -222,14 +230,14 @@ def run_bmatrix(stdscr: "curses._CursesWindow", args: argparse.Namespace) -> Non
 
         if not paused:
             stdscr.erase()
-            speed_mult = 0.28 + (speed_level * 0.16)
+            # Rows per second scaled by speed_level (1..10)
+            rows_per_sec = 8.0 + (speed_level * 3.2)
 
             for i, drop in enumerate(drops):
                 sprite = coins[drop.size_idx]
                 active_key = rainbow_keys[drop.color_idx % len(rainbow_keys)] if color_mode == "rainbow" else color_mode
                 shade_ids = pairs[active_key]
 
-                # Pick shade: larger coins are brighter, tiny coins dimmer
                 if drop.size_idx >= 4:
                     pair_id = shade_ids[0]
                 elif drop.size_idx >= 2:
@@ -243,20 +251,21 @@ def run_bmatrix(stdscr: "curses._CursesWindow", args: argparse.Namespace) -> Non
                 if drop.size_idx <= 1:
                     attr |= curses.A_DIM
 
-                # Draw faint satoshi trail above tiny/small drops
+                base_y = int(drop.y)
+
+                # Deterministic satoshi trail above tiny/small drops (no per-frame flicker)
                 if drop.trail_len > 0:
                     trail_attr = curses.color_pair(shade_ids[2]) | curses.A_DIM
                     for t in range(1, drop.trail_len + 1):
-                        ty = int(drop.y) - t
+                        ty = base_y - t
                         if 0 <= ty < max_y - 1 and 0 <= drop.x < max_x - 1:
-                            ch = mini_char if t == 1 and random.random() < 0.35 else trail_char
+                            ch = mini_char if (t == 1 and (drop.color_idx % 2 == 0)) else trail_char
                             try:
                                 stdscr.addstr(ty, drop.x, ch, trail_attr)
                             except curses.error:
                                 pass
 
                 # Draw coin sprite
-                base_y = int(drop.y)
                 for row_idx, line in enumerate(sprite):
                     ry = base_y + row_idx
                     if 0 <= ry < max_y - 1 and 0 <= drop.x < max_x:
@@ -267,13 +276,17 @@ def run_bmatrix(stdscr: "curses._CursesWindow", args: argparse.Namespace) -> Non
                             except curses.error:
                                 pass
 
-                drop.y += drop.speed * speed_mult
-                if base_y > max_y + 1:
+                drop.y += drop.speed * rows_per_sec * dt
+                if int(drop.y) > max_y + 1:
                     drops[i] = spawn_drop(max_y, max_x, coins, start_offscreen=True)
 
-            stdscr.refresh()
+            stdscr.noutrefresh()
+            curses.doupdate()
 
-        time.sleep(0.035)
+        elapsed = time.monotonic() - now
+        sleep_time = frame_interval - elapsed
+        if sleep_time > 0:
+            time.sleep(sleep_time)
 
 
 def parse_args() -> argparse.Namespace:
